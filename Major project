@@ -1,0 +1,371 @@
+clear
+close all
+clc
+warning off
+
+%% System Parameters
+Nt = 64; Nr = 16; Ns = 4; NRF = 4;
+numSamples = 1000; 
+SNR_dB = -20:5:20;
+
+%% Load Trained Network
+disp("Loading trained network...");
+load('TrainedNetwork.mat');
+
+%% Scenario Selection Menu
+scenarioNames = {
+    '1. LoS - Urban Street'
+    '2. LoS - Rural Open Area'
+    '3. LoS with Blockage'
+    '4. NLoS - Indoor Corridor'
+    '5. NLoS - Dense Urban Canyon'
+    '6. NLoS - Industrial Setting'
+    '7. Rich - Stadium Environment'
+    '8. Rich - Shopping Mall'
+    '9. Rich - High-rise City'
+    '10. Sparse Multipath'
+    '11. Clustered Multipath'
+    '12. Rician Fading'
+    '13. Massive MIMO'
+    '14. Small Array System'
+    '15. Low-SNR Edge User'
+};
+
+%% Main Loop for Interactive Scenario Testing
+continueTest = true;
+allResults = {};
+resultCounter = 1;
+
+while continueTest
+    % Display menu
+    fprintf('\n========================================\n');
+    fprintf('DNN-Based Hybrid Precoding - Scenario Selection\n');
+    fprintf('========================================\n');
+    for i = 1:length(scenarioNames)
+        fprintf('%s\n', scenarioNames{i});
+    end
+    fprintf('========================================\n');
+    
+    % Get user input
+    selectedScenario = input('Enter scenario number (1-15): ');
+    
+    % Validate input
+    if isempty(selectedScenario) || selectedScenario < 1 || selectedScenario > 15
+        fprintf('Invalid selection. Please enter a number between 1 and 15.\n');
+        continue;
+    end
+    
+    fprintf('\nTesting Scenario %d: %s\n', selectedScenario, scenarioNames{selectedScenario});
+    
+    %% Generate Channel Dataset for Selected Scenario
+    disp("Generating channel dataset for selected scenario...");
+    H_data = cell(numSamples,1);
+    for i = 1:numSamples
+        H_data{i} = mmWaveChannel(Nr, Nt, selectedScenario);
+    end
+    
+    %% Test and Performance Evaluation
+    disp("Evaluating spectral efficiency...");
+    SE = zeros(length(SNR_dB), numSamples);
+    
+    for s = 1:numSamples
+        H = H_data{s};
+        x = [real(H(:)); imag(H(:))]';
+        y_pred = predict(net, x);
+        
+        % SVD for optimal solution
+        [U,S,V] = svd(H);
+        
+        % Recover analog precoder/combiner
+        FRF = exp(1j*y_pred(1:Nt*NRF));
+        FRF = reshape(FRF, Nt, NRF);
+        WRF = exp(1j*y_pred(Nt*NRF+1:end));
+        WRF = reshape(WRF, Nr, NRF);
+        
+        % Baseband precoder via least squares
+        FBB = pinv(FRF) * V(:,1:Ns);
+        FBB = FBB / norm(FRF*FBB,'fro') * sqrt(Ns);
+        
+        % Baseband combiner
+        WBB = pinv(WRF) * U(:,1:Ns);
+        
+        % Evaluate Spectral Efficiency
+        for snrIdx = 1:length(SNR_dB)
+            snr = 10^(SNR_dB(snrIdx)/10);
+            Heff = WBB' * WRF' * H * FRF * FBB;
+            SE(snrIdx,s) = log2(det(eye(Ns) + snr/Ns * (Heff*Heff')));
+        end
+    end
+    
+    %% Calculate Statistics
+    meanSE = mean(SE,2);
+    stdSE = std(SE,0,2);
+    minSE = min(SE,[],2);
+    maxSE = max(SE,[],2);
+    
+    % Store results
+    allResults{resultCounter}.scenario = selectedScenario;
+    allResults{resultCounter}.scenarioName = scenarioNames{selectedScenario};
+    allResults{resultCounter}.meanSE = meanSE;
+    allResults{resultCounter}.stdSE = stdSE;
+    allResults{resultCounter}.minSE = minSE;
+    allResults{resultCounter}.maxSE = maxSE;
+    resultCounter = resultCounter + 1;
+    
+    %% Plot Current Scenario Results
+    figure('Name', sprintf('Scenario %d Results', selectedScenario), 'NumberTitle', 'off');
+    
+    % Main spectral efficiency plot
+    subplot(2,1,1);
+    plot(SNR_dB, meanSE, '-o', 'LineWidth', 2, 'MarkerSize', 8);
+    hold on;
+    fill([SNR_dB, fliplr(SNR_dB)], ...
+         [meanSE'-stdSE', fliplr(meanSE'+stdSE')], ...
+         'b', 'FaceAlpha', 0.2, 'EdgeColor', 'none');
+    grid on;
+    xlabel('SNR (dB)', 'FontSize', 12);
+    ylabel('Spectral Efficiency (bps/Hz)', 'FontSize', 12);
+    title(sprintf('Scenario %d: %s', selectedScenario, scenarioNames{selectedScenario}), ...
+          'FontSize', 14, 'FontWeight', 'bold');
+    legend('Mean SE', 'Std Dev', 'Location', 'northwest');
+    
+    % Min/Max plot
+    subplot(2,1,2);
+    plot(SNR_dB, meanSE, '-o', 'LineWidth', 2, 'DisplayName', 'Mean');
+    hold on;
+    plot(SNR_dB, minSE, '--s', 'LineWidth', 1.5, 'DisplayName', 'Min');
+    plot(SNR_dB, maxSE, '--d', 'LineWidth', 1.5, 'DisplayName', 'Max');
+    grid on;
+    xlabel('SNR (dB)', 'FontSize', 12);
+    ylabel('Spectral Efficiency (bps/Hz)', 'FontSize', 12);
+    title('Performance Range', 'FontSize', 12);
+    legend('Location', 'northwest');
+    %% Ask to continue or compare
+    fprintf('\n========================================\n');
+    fprintf('Options:\n');
+    fprintf('1. Test another scenario\n');
+    fprintf('2. Compare all tested scenarios\n');
+    fprintf('3. Exit\n');
+    fprintf('========================================\n');
+    choice = input('Enter your choice (1/2/3): ');
+    
+    switch choice
+        case 1
+            continueTest = true;
+        case 2
+            % Compare all scenarios
+            if ~isempty(allResults)
+                compareScenarios(allResults, SNR_dB);
+            end
+            continueTest = true;
+        case 3
+            continueTest = false;
+            fprintf('\nExiting. Thank you!\n');
+        otherwise
+            fprintf('Invalid choice. Testing another scenario...\n');
+            continueTest = true;
+    end
+end
+
+%% Function to Compare Multiple Scenarios
+function compareScenarios(results, SNR_dB)
+    figure('Name', 'Scenario Comparison', 'NumberTitle', 'off', 'Position', [100 100 1200 600]);
+    
+    % Plot all scenarios
+    subplot(1,2,1);
+    hold on;
+    legendEntries = {};
+    for i = 1:length(results)
+        plot(SNR_dB, results{i}.meanSE, '-o', 'LineWidth', 2, 'MarkerSize', 6);
+        legendEntries{i} = sprintf('S%d: %s', results{i}.scenario, ...
+                                   strrep(results{i}.scenarioName(4:end), '_', ' '));
+    end
+    grid on;
+    xlabel('SNR (dB)', 'FontSize', 12);
+    ylabel('Mean Spectral Efficiency (bps/Hz)', 'FontSize', 12);
+    title('Scenario Comparison', 'FontSize', 14, 'FontWeight', 'bold');
+    legend(legendEntries, 'Location', 'northwest', 'FontSize', 9);
+    
+    % Bar chart at SNR = 20 dB
+    subplot(1,2,2);
+    scenarioNums = zeros(1, length(results));
+    seAt20dB = zeros(1, length(results));
+    for i = 1:length(results)
+        scenarioNums(i) = results{i}.scenario;
+        seAt20dB(i) = results{i}.meanSE(end);
+    end
+    bar(scenarioNums, seAt20dB);
+    grid on;
+    xlabel('Scenario Number', 'FontSize', 12);
+    ylabel('Spectral Efficiency (bps/Hz)', 'FontSize', 12);
+    title('Performance at SNR = 20 dB', 'FontSize', 14, 'FontWeight', 'bold');
+    xticks(scenarioNums);
+    
+    % Print comparison table
+    fprintf('\n========================================\n');
+    fprintf('Comparison Table (SNR = 20 dB)\n');
+    fprintf('========================================\n');
+    fprintf('%-5s | %-30s | %15s\n', 'S#', 'Scenario Name', 'SE (bps/Hz)');
+    fprintf('========================================\n');
+    for i = 1:length(results)
+        fprintf('%-5d | %-30s | %15.4f\n', results{i}.scenario, ...
+                results{i}.scenarioName, results{i}.meanSE(end));
+    end
+    fprintf('========================================\n');
+end
+
+%% mmWave Channel Function with 15 Scenarios
+function H = mmWaveChannel(Nr, Nt, scenario)
+    H = zeros(Nr,Nt);
+
+    switch scenario
+        %% 1. LoS Scenarios (Strong Direct Path)
+        case 1  % LoS - Urban Street
+            L = 1; AoD = deg2rad(30); AoA = deg2rad(20); alpha = 1;
+            At = exp(1j*(0:Nt-1)'*AoD)/sqrt(Nt);
+            Ar = exp(1j*(0:Nr-1)'*AoA)/sqrt(Nr);
+            H = alpha * Ar * At';
+
+        case 2  % LoS - Rural Open Area
+            L = 1; AoD = deg2rad(15); AoA = deg2rad(10); alpha = 1.2;
+            At = exp(1j*(0:Nt-1)'*AoD)/sqrt(Nt);
+            Ar = exp(1j*(0:Nr-1)'*AoA)/sqrt(Nr);
+            H = alpha * Ar * At';
+
+        case 3  % LoS with Blockage
+            L = 1; AoD = deg2rad(45); AoA = deg2rad(30); alpha = 0.7;
+            At = exp(1j*(0:Nt-1)'*AoD)/sqrt(Nt);
+            Ar = exp(1j*(0:Nr-1)'*AoA)/sqrt(Nr);
+            H = alpha * Ar * At';
+
+        %% 2. NLoS Scenarios (Weak Multipath)
+        case 4  % NLoS - Indoor Corridor
+            L = randi([2,3]); 
+            AoD = 2*pi*rand(1,L); AoA = 2*pi*rand(1,L);
+            alpha = 0.2*(randn(1,L)+1j*randn(1,L))/sqrt(2);
+            for l = 1:L
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        case 5  % NLoS - Dense Urban Canyon
+            L = randi([3,5]); 
+            AoD = 2*pi*rand(1,L); AoA = 2*pi*rand(1,L);
+            alpha = (0.3*rand(1,L)).*exp(1j*2*pi*rand(1,L));
+            for l = 1:L
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        case 6  % NLoS - Industrial Setting
+            L = randi([2,4]); 
+            AoD = 2*pi*rand(1,L); AoA = 2*pi*rand(1,L);
+            alpha = 0.25*(randn(1,L)+1j*randn(1,L))/sqrt(2);
+            for l = 1:L
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        %% 3. Rich Scattering Scenarios
+        case 7  % Rich - Stadium Environment
+            L = randi([8,12]); 
+            AoD = 2*pi*rand(1,L); AoA = 2*pi*rand(1,L);
+            alpha = (randn(1,L)+1j*randn(1,L))/sqrt(2*L);
+            for l = 1:L
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        case 8  % Rich - Shopping Mall
+            L = randi([10,15]); 
+            AoD = 2*pi*rand(1,L); AoA = 2*pi*rand(1,L);
+            alpha = exp(1j*2*pi*rand(1,L)).*rand(1,L);
+            for l = 1:L
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        case 9  % Rich - High-rise City
+            L = 12; 
+            AoD = 2*pi*rand(1,L); AoA = 2*pi*rand(1,L);
+            alpha = (randn(1,L)+1j*randn(1,L))/sqrt(2*L);
+            for l = 1:L
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        %% 4. Special Propagation Scenarios
+        case 10 % Sparse Multipath
+            L = randi([2,3]); 
+            AoD = 2*pi*rand(1,L); AoA = 2*pi*rand(1,L);
+            alpha = 0.5*(randn(1,L)+1j*randn(1,L))/sqrt(2);
+            for l = 1:L
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        case 11 % Clustered Multipath
+            clusters = 3; pathsPerCluster = 3;
+            L = clusters*pathsPerCluster;
+            H = zeros(Nr,Nt);
+            for c = 1:clusters
+                meanAoD = 2*pi*rand; meanAoA = 2*pi*rand;
+                for p = 1:pathsPerCluster
+                    AoD = meanAoD + 0.1*randn;
+                    AoA = meanAoA + 0.1*randn;
+                    alpha = (randn+1j*randn)/sqrt(2*L);
+                    At = exp(1j*(0:Nt-1)'*AoD)/sqrt(Nt);
+                    Ar = exp(1j*(0:Nr-1)'*AoA)/sqrt(Nr);
+                    H = H + alpha*Ar*At';
+                end
+            end
+
+        case 12 % Rician Fading
+            L = 1; AoD = deg2rad(20); AoA = deg2rad(10); alpha = 1;
+            At = exp(1j*(0:Nt-1)'*AoD)/sqrt(Nt);
+            Ar = exp(1j*(0:Nr-1)'*AoA)/sqrt(Nr);
+            H = alpha*Ar*At';
+            Ls = 4;
+            AoD = 2*pi*rand(1,Ls); AoA = 2*pi*rand(1,Ls);
+            alpha = 0.3*(randn(1,Ls)+1j*randn(1,Ls))/sqrt(2*Ls);
+            for l = 1:Ls
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        %% 5. System-Level Variations
+        case 13 % Massive MIMO
+            L = 8; 
+            AoD = 2*pi*rand(1,L); AoA = 2*pi*rand(1,L);
+            alpha = (randn(1,L)+1j*randn(1,L))/sqrt(2*L);
+            for l = 1:L
+                At = exp(1j*(0:Nt-1)'*AoD(l))/sqrt(Nt);
+                Ar = exp(1j*(0:Nr-1)'*AoA(l))/sqrt(Nr);
+                H = H + alpha(l)*Ar*At';
+            end
+
+        case 14 % Small Array System
+            L = 1; AoD = deg2rad(25); AoA = deg2rad(15); alpha = 1;
+            At = exp(1j*(0:Nt-1)'*AoD)/sqrt(Nt);
+            Ar = exp(1j*(0:Nr-1)'*AoA)/sqrt(Nr);
+            H = alpha * Ar * At';
+
+        case 15 % Low-SNR Edge User
+            L = 1; AoD = 2*pi*rand; AoA = 2*pi*rand;
+            alpha = 0.1*(randn+1j*randn)/sqrt(2);
+            At = exp(1j*(0:Nt-1)'*AoD)/sqrt(Nt);
+            Ar = exp(1j*(0:Nr-1)'*AoA)/sqrt(Nr);
+            H = alpha * Ar * At';
+
+        otherwise
+            error('Invalid scenario number. Choose 1–15.');
+    end
+end
